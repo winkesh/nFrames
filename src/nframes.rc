@@ -1,0 +1,26 @@
+// nframes.rc: icons (1 off, 2 on; the first is the exe's own) and the name Windows shows for the app
+#include <winver.h>
+1 ICON "nframes.ico"
+2 ICON "nframes_on.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "nFrames"
+            VALUE "ProductName", "nFrames"
+            VALUE "FileVersion", "1.0"
+            VALUE "ProductVersion", "1.0"
+            VALUE "OriginalFilename", "nFrames.exe"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
