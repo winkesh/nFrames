@@ -13,8 +13,12 @@ New-Item -ItemType Directory -Force (Join-Path $root $Out) | Out-Null
 foreach ($m in "nomid_cut_w0.75_leaky_d4", "cut_w0.75_leaky_d4", "w0.75_leaky_d6", "w1.0_leaky_d6") {  # Coolest, Cool, Balanced, Quality
     $onnx = Join-Path $root "models\flow_fp32_${m}_s0.25_in4.onnx"
     $engine = Join-Path $root "$Out\flow_fp16_${m}_s0.25_in4.engine"
-    $extra = if ($AnyRtx) { @("--hardwareCompatibilityLevel=ampere+") } else { @() }
+    $extra = @(if ($AnyRtx) { "--hardwareCompatibilityLevel=ampere+" })  # @() keeps it an array: a splatted string goes in letter by letter
     "building $engine"
-    & $trtexec --onnx=$onnx --saveEngine=$engine --fp16 @extra | Out-Null
-    if (-not (Test-Path $engine)) { throw "engine build failed: $m" }
+    if (Test-Path $engine) { Remove-Item $engine }  # so a failed build can't leave an old engine looking fine
+    # trtexec prints warnings on stderr, which Windows PowerShell 5.1 turns into terminating errors under "Stop"
+    $ErrorActionPreference = "Continue"
+    & $trtexec --onnx=$onnx --saveEngine=$engine --fp16 @extra 2>&1 | Out-Null
+    $ErrorActionPreference = "Stop"
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $engine)) { throw "engine build failed: $m" }
 }
