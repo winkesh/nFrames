@@ -11,7 +11,8 @@ Built for an RTX 3050 6GB Laptop GPU, where NVIDIA's own frame generation (RTX 4
 
 | | |
 |---|---|
-| Generation cost | 2.0–3 ms of GPU time per real frame (2x–4x) |
+| Generation cost | 1.35–2.2 ms of GPU time per real frame at 2x (Coolest to Quality), a little more at 3x–4x |
+| Video memory | about 230 MB for nFrames itself (the log shows it as "nFrames' own VRAM") |
 | Added latency, 40 fps base, 2x | +13.9 ms (the real frame must wait half a game frame) |
 | Real frame to screen, 30 fps at 4x | 27.8 ms |
 | Temperature with the clock cap | 71–74 °C over hours of COD, AC Black Flag Resynced, Cyberpunk 2077 (COD uncapped: 87 °C, throttling) |
@@ -31,7 +32,7 @@ borderless 1920×1080 (windows a few pixels larger, like Lunar Client's, are fin
    on 120 Hz, 29 fps for 4x or 39 for 3x. Turn off the game's own frame generation.
 2. Run `nFrames.exe` (as administrator for the GPU clock cap). In the game press **Ctrl+Alt+F** to turn it on or off,
    **Ctrl+Alt+Q** to quit.
-3. The tray menu picks the model (Cool, Balanced, Quality), the multiplier (2x–4x; it steps down by itself when the
+3. The tray menu picks the model (Coolest, Cool, Balanced, Quality), the multiplier (2x–4x; it steps down by itself when the
    game runs too fast for the screen) and a GPU clock cap that keeps the GPU cool while nFrames is on.
 
 Ctrl+Alt+K runs a 21-minute clock test in the current game and writes the lowest-power cap that keeps up to the log.
@@ -70,7 +71,7 @@ Run the CMake commands from a "x64 Native Tools" prompt.
 | `src/nframes.cpp` | the app: capture, overlay, pacing, multiplier, tray, hotkeys, log |
 | `src/gen.h`, `src/gen.cu` | GPU frame generation: TensorRT network, warp kernel, still-pixel mask |
 | `src/cut.h` | scene-cut detector |
-| `models/` | the three networks as ONNX (Cool, Balanced, Quality) |
+| `models/` | the four networks as ONNX (Coolest, Cool, Balanced, Quality) |
 | `scripts/` | engine build and portable package |
 | `packaging/README.txt` | the README that ships in the zip |
 

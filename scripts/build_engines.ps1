@@ -10,7 +10,7 @@ $trtexec = Join-Path $TensorRT "bin\trtexec.exe"
 if (-not (Test-Path $trtexec)) { throw "trtexec not found in $TensorRT\bin (pass -TensorRT <folder>)" }
 $env:Path = "$TensorRT\bin;$TensorRT\lib;$env:Path"
 New-Item -ItemType Directory -Force (Join-Path $root $Out) | Out-Null
-foreach ($m in "cut_w0.75_leaky_d4", "w0.75_leaky_d6", "w1.0_leaky_d6") {  # Cool, Balanced, Quality
+foreach ($m in "nomid_cut_w0.75_leaky_d4", "cut_w0.75_leaky_d4", "w0.75_leaky_d6", "w1.0_leaky_d6") {  # Coolest, Cool, Balanced, Quality
     $onnx = Join-Path $root "models\flow_fp32_${m}_s0.25_in4.onnx"
     $engine = Join-Path $root "$Out\flow_fp16_${m}_s0.25_in4.engine"
     $extra = if ($AnyRtx) { @("--hardwareCompatibilityLevel=ampere+") } else { @() }

@@ -2,9 +2,9 @@
 // real frame -> 1/4-res planar float (the net's own bilinear downscale, done here) -> TensorRT flow net -> warp + blend
 // straight from the two real textures into the output texture, all on one CUDA stream.
 #include "gen.h"
-#include <d3d11.h>
+#include <d3d11_4.h>
+#include <dxgi1_2.h>
 #include <cuda_runtime.h>
-#include <cuda_d3d11_interop.h>
 #include <NvInfer.h>
 #include <cstdio>
 #include <fstream>
@@ -136,9 +136,16 @@ const dim3 BLOCK(32, 8);
 
 struct Gen::Impl {
     cudaStream_t s{};
-    cudaGraphicsResource* res[2 + MAX_OUT]{};  // real0, real1, the generated frames
-    cudaArray_t array[2 + MAX_OUT]{};          // the mapped array each surface object was made for
+    // real0, real1, the generated frames: shared D3D11 textures imported as external memory. Registering them
+    // (cudaGraphicsD3D11RegisterResource) cost 24 MB of VRAM per 1080p texture, importing costs the texture's own 8 MB.
+    // One shared fence orders D3D and CUDA work, in place of map/unmap (also 0.37 ms less per frame).
+    cudaExternalMemory_t mem[2 + MAX_OUT]{};
+    cudaMipmappedArray_t arr[2 + MAX_OUT]{};
     cudaSurfaceObject_t surf[2 + MAX_OUT]{};
+    ID3D11DeviceContext4* d3d{};
+    ID3D11Fence* fence{};
+    cudaExternalSemaphore_t sem{};
+    uint64_t fence_value = 0;
     float *quarter[2]{}, *thumb[2]{}, *flow{}, *mask{};
     unsigned char* still_run{};  // W x H, see warp()
     cudaEvent_t ev0{}, ev1{};
@@ -153,33 +160,45 @@ struct Gen::Impl {
         if (!ctx->enqueueV3(s)) throw std::runtime_error("TensorRT enqueueV3 failed");
     }
 
-    // map textures for this stream's work (one call, one sync with D3D); a surface object is remade only if its array moved
-    void map(const std::vector<int>& ids) {
-        std::vector<cudaGraphicsResource*> r;
-        for (int i : ids) r.push_back(res[i]);
-        CK(cudaGraphicsMapResources((int)r.size(), r.data(), s));
-        for (int i : ids) {
-            cudaArray_t a;
-            CK(cudaGraphicsSubResourceGetMappedArray(&a, res[i], 0, 0));
-            if (a == array[i]) continue;
-            if (surf[i]) CK(cudaDestroySurfaceObject(surf[i]));
-            cudaResourceDesc d{};
-            d.resType = cudaResourceTypeArray;
-            d.res.array.array = a;
-            CK(cudaCreateSurfaceObject(&surf[i], &d));
-            array[i] = a;
-        }
+    // what map/unmap did: CUDA work queued after from_d3d() sees all D3D work queued before it, and D3D work queued after
+    // to_d3d() sees all CUDA work queued before it. D3D signals only values CUDA then waits for, and waits only for
+    // values CUDA has been told to signal, so neither side waits for a value nobody will set.
+    void from_d3d() {
+        d3d->Signal(fence, ++fence_value);
+        d3d->Flush();  // the signal must reach the GPU, or CUDA would wait for it forever
+        cudaExternalSemaphoreWaitParams w{};
+        w.params.fence.value = fence_value;
+        CK(cudaWaitExternalSemaphoresAsync(&sem, &w, 1, s));
     }
 
-    void unmap(const std::vector<int>& ids) {
-        std::vector<cudaGraphicsResource*> r;
-        for (int i : ids) r.push_back(res[i]);
-        CK(cudaGraphicsUnmapResources((int)r.size(), r.data(), s));
+    void to_d3d() {
+        cudaExternalSemaphoreSignalParams sg{};
+        sg.params.fence.value = ++fence_value;
+        CK(cudaSignalExternalSemaphoresAsync(&sem, &sg, 1, s));
+        d3d->Wait(fence, fence_value);
     }
 };
 
-Gen::Gen(const char* engine_path, ID3D11Texture2D* real0, ID3D11Texture2D* real1, ID3D11Texture2D* const* out) : p(new Impl) {
+static HANDLE shared_handle(ID3D11Texture2D* r) {
+    IDXGIResource1* dr = nullptr;
+    HANDLE h = nullptr;
+    if (FAILED(r->QueryInterface(__uuidof(IDXGIResource1), (void**)&dr)) ||
+        FAILED(dr->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &h))) {
+        if (dr) dr->Release();
+        throw std::runtime_error("can't share a texture with CUDA (it needs D3D11_RESOURCE_MISC_SHARED_NTHANDLE)");
+    }
+    dr->Release();
+    return h;
+}
+
+Gen::Gen(const char* engine_path, ID3D11DeviceContext* d3d, ID3D11Texture2D* real0, ID3D11Texture2D* real1,
+         ID3D11Texture2D* const* out) : p(new Impl) {
     CK(cudaSetDevice(0));
+    // CUDA's default reserves (1 KB stack per resident thread, 8 MB device malloc heap, 1 MB printf buffer) cost 22 MB of
+    // VRAM we never use; kernels that need more stack get it from the driver at launch
+    CK(cudaDeviceSetLimit(cudaLimitStackSize, 256));
+    CK(cudaDeviceSetLimit(cudaLimitMallocHeapSize, 0));
+    CK(cudaDeviceSetLimit(cudaLimitPrintfFifoSize, 0));
     int least, greatest;
     CK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
     CK(cudaStreamCreateWithPriority(&p->s, cudaStreamNonBlocking, greatest));
@@ -187,8 +206,52 @@ Gen::Gen(const char* engine_path, ID3D11Texture2D* real0, ID3D11Texture2D* real1
     CK(cudaEventCreate(&p->ev1));
     ID3D11Texture2D* tex[2 + MAX_OUT] = {real0, real1};
     for (int i = 0; i < MAX_OUT; ++i) tex[2 + i] = out[i];
-    for (int i = 0; i < 2 + MAX_OUT; ++i)
-        CK(cudaGraphicsD3D11RegisterResource(&p->res[i], tex[i], cudaGraphicsRegisterFlagsSurfaceLoadStore));
+    for (int i = 0; i < 2 + MAX_OUT; ++i) {
+        D3D11_TEXTURE2D_DESC td;
+        tex[i]->GetDesc(&td);
+        if (td.Width != W || td.Height != H || td.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
+            throw std::runtime_error("Gen needs 1920x1080 BGRA8 textures");
+        cudaExternalMemoryHandleDesc hd{};
+        hd.type = cudaExternalMemoryHandleTypeD3D11Resource;
+        hd.handle.win32.handle = shared_handle(tex[i]);
+        hd.size = (unsigned long long)W * H * 4;
+        hd.flags = cudaExternalMemoryDedicated;
+        const cudaError_t e = cudaImportExternalMemory(&p->mem[i], &hd);
+        CloseHandle(hd.handle.win32.handle);  // the import holds its own reference
+        CK(e);
+        cudaExternalMemoryMipmappedArrayDesc md{};
+        md.formatDesc = cudaCreateChannelDesc<uchar4>();
+        md.extent = make_cudaExtent(W, H, 0);
+        md.flags = cudaArraySurfaceLoadStore;
+        md.numLevels = 1;
+        CK(cudaExternalMemoryGetMappedMipmappedArray(&p->arr[i], p->mem[i], &md));
+        cudaArray_t a;
+        CK(cudaGetMipmappedArrayLevel(&a, p->arr[i], 0));
+        cudaResourceDesc rd{};
+        rd.resType = cudaResourceTypeArray;
+        rd.res.array.array = a;
+        CK(cudaCreateSurfaceObject(&p->surf[i], &rd));
+    }
+    ID3D11Device* dev;
+    d3d->GetDevice(&dev);
+    ID3D11Device5* dev5 = nullptr;
+    const HRESULT hr5 = dev->QueryInterface(__uuidof(ID3D11Device5), (void**)&dev5);
+    dev->Release();
+    if (FAILED(hr5) || FAILED(d3d->QueryInterface(__uuidof(ID3D11DeviceContext4), (void**)&p->d3d)) ||
+        FAILED(dev5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, __uuidof(ID3D11Fence), (void**)&p->fence))) {
+        if (dev5) dev5->Release();
+        throw std::runtime_error("D3D11 fences are not available (needs Windows 10 1703+)");
+    }
+    dev5->Release();
+    HANDLE fh = nullptr;
+    if (FAILED(p->fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &fh)))
+        throw std::runtime_error("can't share a D3D11 fence with CUDA");
+    cudaExternalSemaphoreHandleDesc sd{};
+    sd.type = cudaExternalSemaphoreHandleTypeD3D11Fence;
+    sd.handle.win32.handle = fh;
+    const cudaError_t es = cudaImportExternalSemaphore(&p->sem, &sd);
+    CloseHandle(fh);
+    CK(es);
     for (auto** b : {&p->quarter[0], &p->quarter[1]}) CK(cudaMalloc(b, 3 * FH * FW * sizeof(float)));
     for (auto** b : {&p->thumb[0], &p->thumb[1]}) CK(cudaMalloc(b, 3 * TH * TW * sizeof(float)));
     CK(cudaMalloc(&p->flow, 4 * FH * FW * sizeof(float)));
@@ -211,6 +274,7 @@ Gen::Gen(const char* engine_path, ID3D11Texture2D* real0, ID3D11Texture2D* real1
 }
 
 Gen::~Gen() {
+    cudaStreamSynchronize(p->s);  // nothing of ours may still run on the shared textures
     for (auto g : p->graph)
         if (g) cudaGraphExecDestroy(g);
     delete p->ctx;
@@ -218,8 +282,13 @@ Gen::~Gen() {
     delete p->runtime;
     for (auto sf : p->surf)
         if (sf) cudaDestroySurfaceObject(sf);
-    for (auto* r : p->res)
-        if (r) cudaGraphicsUnregisterResource(r);
+    for (auto a : p->arr)
+        if (a) cudaFreeMipmappedArray(a);
+    for (auto m : p->mem)
+        if (m) cudaDestroyExternalMemory(m);
+    if (p->sem) cudaDestroyExternalSemaphore(p->sem);
+    if (p->fence) p->fence->Release();
+    if (p->d3d) p->d3d->Release();
     for (void* b : {(void*)p->quarter[0], (void*)p->quarter[1], (void*)p->thumb[0], (void*)p->thumb[1], (void*)p->flow, (void*)p->mask,
                     (void*)p->still_run})
         cudaFree(b);
@@ -231,10 +300,10 @@ Gen::~Gen() {
 
 void Gen::load(int slot) {
     CK(cudaEventRecord(p->ev0, p->s));
-    p->map({slot});
+    p->from_d3d();  // the copy of the captured frame into this texture
     to_quarter<<<grid(FW, FH, BLOCK), BLOCK, 0, p->s>>>(p->surf[slot], p->quarter[slot]);
     CK(cudaGetLastError());
-    p->unmap({slot});
+    p->to_d3d();
     to_thumb<<<grid(TW, TH, BLOCK), BLOCK, 0, p->s>>>(p->quarter[slot], p->thumb[slot]);
     CK(cudaGetLastError());
 }
@@ -253,15 +322,13 @@ void Gen::generate(int prev, int cur, int frames) {
         CK(cudaGraphInstantiate(&p->graph[cur], g, 0));
         CK(cudaGraphDestroy(g));
     }
-    std::vector<int> ids = {prev, cur};
-    for (int i = 0; i < frames; ++i) ids.push_back(2 + i);
-    p->map(ids);
+    p->from_d3d();  // the output textures may still be in D3D copies of the last frames
     for (int i = 0; i < frames; ++i) {  // frame i at t = (i+1)/(frames+1): one net run, one warp per generated frame
         warp<<<grid(W, H, BLOCK), BLOCK, 0, p->s>>>(p->surf[prev], p->surf[cur], p->flow, p->mask, p->surf[2 + i],
                                                     (i + 1) / (frames + 1.f), p->still_run, i == 0);
         CK(cudaGetLastError());
     }
-    p->unmap(ids);
+    p->to_d3d();
     CK(cudaEventRecord(p->ev1, p->s));
 }
 

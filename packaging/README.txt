@@ -26,7 +26,7 @@ USE
     144 Hz screen:  35 fps -> 4x (140)    47 fps -> 3x (141)    70 fps -> 2x (140)    or 30 fps -> 4x (120)
     120 Hz screen:  29 fps -> 4x (116)    39 fps -> 3x (117)    58 fps -> 2x (116)
   (Windows Settings > Display > Advanced display shows your refresh rate.)
-  Model (tray menu or Ctrl+Alt+N): Cool is the fastest, Quality the sharpest. Cool is the default.
+  Model (tray menu or Ctrl+Alt+N): Coolest is the fastest, Quality the sharpest. Cool is the default.
   GPU clock cap (tray menu): runs the GPU cooler while nFrames is on. Off by default; it only works when
   nFrames.exe is started with "Run as administrator". On an RTX 3050 laptop: 1400 MHz was enough for COD and
   AC Black Flag (about 70-74 C, no throttling), Cyberpunk needed 1600-1800. Ctrl+Alt+K runs a 21-minute test in

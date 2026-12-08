@@ -15,7 +15,7 @@
 //         rate 2x doesn't fit on screen and presents queue up (measured 34.7 ms at 71 fps on 144 Hz), so real frames
 //         only until the game is back under it (NFRAMES_AUTO=0 disables).
 //   dump: like gen, and save 3 (A, middle, B) sets as raw BGRA to out/, to check the output against the PyTorch model.
-// Models: the three in MODELS, each a TensorRT fp16 engine built on the user's PC from models/*.onnx by
+// Models: the four in MODELS, each a TensorRT fp16 engine built on the user's PC from models/*.onnx by
 // scripts/build_engines.ps1 (1/4-res frames in, 1/4-res flow + blend mask out), loaded from next to the exe. One
 // thread does all D3D/CUDA work and never blocks on the compositor: it sleeps on a high-resolution timer until the
 // next scheduled present or the next captured frame.
@@ -117,11 +117,14 @@ constexpr int HOTKEY_TOGGLE = 1, HOTKEY_QUIT = 2, HOTKEY_TEST = 3, HOTKEY_MODEL 
 // generation per frame in the app on a GPU-bound test scene; dB vs Quality on held-out game clips.
 struct Model { const wchar_t* name; const wchar_t* detail; const char* engine; };
 static constexpr Model MODELS[] = {
-    {L"Quality", L"full width (2.4 ms)", "flow_fp16_w1.0_leaky_d6_s0.25_in4.engine"},
-    {L"Balanced", L"3/4 width (2.0 ms, -0.06 dB)", "flow_fp16_w0.75_leaky_d6_s0.25_in4.engine"},
+    {L"Quality", L"full width (2.2 ms)", "flow_fp16_w1.0_leaky_d6_s0.25_in4.engine"},
+    {L"Balanced", L"3/4 width (1.85 ms, -0.06 dB)", "flow_fp16_w0.75_leaky_d6_s0.25_in4.engine"},
     // Cool is also trained not to ghost at scene cuts:
     // cuts vs a clean frame 20.2 -> 25.3 dB within a game, 16.2 -> 40.0 dB across games, -0.01..-0.04 dB on held-out AAA
-    {L"Cool", L"3/4 width, shallower, clean cuts (1.85 ms, -0.1 dB)", "flow_fp16_cut_w0.75_leaky_d4_s0.25_in4.engine"},
+    {L"Cool", L"3/4 width, shallower, clean cuts (1.7 ms, -0.1 dB)", "flow_fp16_cut_w0.75_leaky_d4_s0.25_in4.engine"},
+    // Coolest: Cool without its middle block (network 0.75 vs 1.12 ms), same cut training: -0.05..-0.14 dB vs Cool on
+    // held-out AAA, cuts within a game 27.3 dB (Cool 25.3)
+    {L"Coolest", L"3/4 width, 2 blocks, clean cuts (1.35 ms, -0.2 dB)", "flow_fp16_nomid_cut_w0.75_leaky_d4_s0.25_in4.engine"},
 };
 constexpr int N_MODELS = sizeof MODELS / sizeof MODELS[0];
 // GPU clock cap while nframes is on, removed when it turns off (other games run uncapped). Measured in COD with
@@ -643,7 +646,8 @@ static void report(const char* name, std::vector<int64_t> v, double unit = 1e4) 
            v.back() / unit, v.size());
 }
 
-static winrt::com_ptr<ID3D11Texture2D> make_texture(ID3D11Device* dev, int w, int h, D3D11_USAGE usage, UINT bind, UINT cpu) {
+static winrt::com_ptr<ID3D11Texture2D> make_texture(ID3D11Device* dev, int w, int h, D3D11_USAGE usage, UINT bind, UINT cpu,
+                                                    UINT misc = 0) {
     D3D11_TEXTURE2D_DESC d{};
     d.Width = w;
     d.Height = h;
@@ -653,6 +657,7 @@ static winrt::com_ptr<ID3D11Texture2D> make_texture(ID3D11Device* dev, int w, in
     d.Usage = usage;
     d.BindFlags = bind;
     d.CPUAccessFlags = cpu;
+    d.MiscFlags = misc;
     winrt::com_ptr<ID3D11Texture2D> t;
     winrt::check_hresult(dev->CreateTexture2D(&d, nullptr, t.put()));
     return t;
@@ -734,11 +739,20 @@ static bool run(HWND game, const Opts& o) {
 
     // our copies of the last two real frames + the generated frame, shared with CUDA
     winrt::com_ptr<ID3D11Texture2D> real[2], mids[Gen::MAX_OUT], staging;
-    for (auto& t : real) t = make_texture(dev.get(), size.Width, size.Height, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0);
-    for (auto& t : mids) t = make_texture(dev.get(), size.Width, size.Height, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0);
+    const UINT shared = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;  // imported by CUDA (gen.cu)
+    for (auto& t : real) t = make_texture(dev.get(), size.Width, size.Height, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, shared);
+    for (auto& t : mids) t = make_texture(dev.get(), size.Width, size.Height, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, shared);
     ID3D11Texture2D* const mid_ptrs[Gen::MAX_OUT] = {mids[0].get(), mids[1].get(), mids[2].get()};
     std::unique_ptr<Gen> gen;
-    if (generating) gen = std::make_unique<Gen>(engine.c_str(), real[0].get(), real[1].get(), mid_ptrs);
+    if (generating) gen = std::make_unique<Gen>(engine.c_str(), ctx.get(), real[0].get(), real[1].get(), mid_ptrs);
+    // our own video memory (this process, all of D3D + CUDA + TensorRT), logged once generation has run
+    const auto adapter3 = adapter.as<IDXGIAdapter3>();
+    auto own_vram_mb = [&] {
+        DXGI_QUERY_VIDEO_MEMORY_INFO vi{};
+        adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vi);
+        return (int)(vi.CurrentUsage >> 20);
+    };
+    bool vram_logged = false;
     if (mode == L"dump") {
         staging = make_texture(dev.get(), size.Width, size.Height, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ);
         CreateDirectoryW(L"out", nullptr);
@@ -1295,6 +1309,10 @@ static bool run(HWND game, const Opts& o) {
                 gen->generate(1 - cur, cur, k - 1);
                 gen_us.push_back((int64_t)(gen->last_gpu_ms() * 1000));
                 hb_gen.push_back(gen_us.back());
+                if (!vram_logged && gen_us.size() >= 10) {  // both directions' CUDA graphs exist by now
+                    vram_logged = true;
+                    say("  nFrames' own VRAM: %d MB\n", own_vram_mb());
+                }
             }
             gen->thumb(cur, thumbs[cur].data());
             if (have_prev) {

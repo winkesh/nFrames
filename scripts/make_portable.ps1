@@ -8,7 +8,8 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot
 Set-Location $root
 $any = "build\engines-any-rtx"
-if (-not (Test-Path "$any\flow_fp16_w1.0_leaky_d6_s0.25_in4.engine")) { & "$PSScriptRoot\build_engines.ps1" -TensorRT $TensorRT -AnyRtx -Out $any }
+$missing = Get-ChildItem models\*.onnx | Where-Object { -not (Test-Path ("$any\" + ($_.BaseName -replace "^flow_fp32_", "flow_fp16_") + ".engine")) }
+if ($missing) { & "$PSScriptRoot\build_engines.ps1" -TensorRT $TensorRT -AnyRtx -Out $any }  # any model without one
 $p = "dist\nFrames-portable"
 if (Test-Path $p) { Remove-Item -Recurse -Force $p }
 New-Item -ItemType Directory $p | Out-Null
